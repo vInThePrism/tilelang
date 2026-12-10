@@ -817,5 +817,48 @@ def test_scan_offset_subregion():
                 run_scan_offset_subregion(H, W, 64, 128, op=op, dim=dim, reverse=reverse)
 
 
+def _cumsum_after_onchip_write(dim, reverse=False):
+    # A 2-D shared buffer written on chip before T.cumsum reads it: role-based warp
+    # specialization versions it with a stage axis of extent 1 (#4124).
+    @T.prim_func
+    def main(X: T.Tensor((64, 64), T.float32), O: T.Tensor((64, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            f = T.alloc_fragment((64, 64), T.float32)
+            T.copy(X, f)
+            s = T.alloc_shared((64, 64), T.float32)
+            T.copy(f, s)
+            T.cumsum(s, dim=dim, reverse=reverse)
+            T.copy(s, O)
+
+    return main
+
+
+@pytest.mark.parametrize("arch", ["sm_90a", "sm_100a"])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_cumsum_smem_auto_warp_specialized_lowers(arch, dim):
+    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    config = {"tl.enable_auto_warp_specialization": "role_based"}
+    with tvm.transform.PassContext(opt_level=3, config=config), target:
+        artifact = tl.lower(_cumsum_after_onchip_write(dim), target=target, enable_device_compile=False)
+    # The scan of the one version is still a 2-D scan along the requested axis.
+    assert "tl::CumSum2D<" in artifact.kernel_source
+    assert any(f", {dim}, false," in line for line in artifact.kernel_source.splitlines() if "CumSum2D<" in line)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cumsum_smem_auto_warp_specialized_numerical(dim, reverse):
+    kernel = tl.compile(
+        _cumsum_after_onchip_write(dim, reverse),
+        out_idx=[1],
+        pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
+    )
+    x = torch.randn(64, 64, device="cuda", dtype=torch.float32)
+    ref = torch.flip(torch.flip(x, [dim]).cumsum(dim), [dim]) if reverse else x.cumsum(dim)
+    torch.testing.assert_close(kernel(x), ref, atol=1e-3, rtol=1e-3)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

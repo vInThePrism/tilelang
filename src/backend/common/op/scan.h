@@ -48,16 +48,25 @@ Stmt LowerSharedScan(const ScanOpNode &op, const LowerArgs &lower_args,
       src_extents.push_back(range->extent);
     }
     int ndim = static_cast<int>(src_extents.size());
+    // Leading unit-extent axes before the scanned axis (e.g. the stage axis
+    // that warp specialization prepends to a versioned buffer) do not change
+    // the scan: drop them, so a 2-D scan of one version stays 2-D.
+    int dim = op.dim;
+    while (ndim > 2 && dim > 0 && is_one(src_extents[0])) {
+      src_extents.erase(src_extents.begin());
+      --ndim;
+      --dim;
+    }
 
     if (ndim == 1) {
-      ICHECK_EQ(op.dim, 0) << scan_noun
+      ICHECK_EQ(dim, 0) << scan_noun
                            << " over a 1D buffer only supports dim = 0.";
       ss << "tl::" << symbol_prefix << "1D<" << threads << ", "
          << (op.reverse ? "true" : "false") << ", " << thread_offset
          << ">::run";
       args = {StringImm(ss.str()), src_ptr, dst_ptr, src_extents[0]};
     } else if (ndim == 2) {
-      ss << "tl::" << symbol_prefix << "2D<" << threads << ", " << op.dim
+      ss << "tl::" << symbol_prefix << "2D<" << threads << ", " << dim
          << ", " << (op.reverse ? "true" : "false") << ", " << thread_offset
          << ">::run";
       PrimExpr src_stride = op.src->shape[op.src->shape.size() - 1];

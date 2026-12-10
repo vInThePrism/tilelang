@@ -2167,6 +2167,19 @@ private:
       Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
       if (is_region)
         region_write_ = false;
+      // A scan's `dim` counts the axes of its source region. Prepending
+      // version axes to that region shifts the scanned axis by as many.
+      if (IsScanOp(call->op) && call->args.size() >= 3) {
+        int added = NumRegionExtents(call->args[0]) - NumRegionExtents(op->args[0]);
+        if (added > 0) {
+          if (const auto *dim = call->args[2].as<IntImmNode>()) {
+            Array<PrimExpr> args = call->args;
+            args.Set(2, IntImm(dim->dtype, dim->value + added));
+            return Call(call->dtype, call->op, std::move(args),
+                        call->annotations, call->span);
+          }
+        }
+      }
       if (call->op.same_as(region()) && call->args.size() >= 2) {
         if (const auto *load = call->args[0].as<BufferLoadNode>()) {
           size_t num_extents = call->args.size() - 2;
@@ -2184,6 +2197,19 @@ private:
         }
       }
       return call;
+    }
+
+    static bool IsScanOp(const RelaxExpr &op) {
+      static const Op &cumsum = Op::Get("tl.tileop.cumsum");
+      static const Op &cummax = Op::Get("tl.tileop.cummax");
+      return op.same_as(cumsum) || op.same_as(cummax);
+    }
+
+    static int NumRegionExtents(const PrimExpr &e) {
+      const auto *call = e.as<CallNode>();
+      if (!call || !call->op.same_as(region()) || call->args.size() < 2)
+        return 0;
+      return static_cast<int>(call->args.size()) - 2;
     }
 
     // versioned_ is identity-keyed: a miss must mean an unpipelined
