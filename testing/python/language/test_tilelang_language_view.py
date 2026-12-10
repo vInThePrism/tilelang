@@ -91,6 +91,24 @@ def test_view_subbyte_dtype_change():
     assert A_viewed.data.same_as(A.data)
 
 
+def test_view_more_than_int32_bits():
+    # 248320 x 5120 fp4 values are 5,085,593,600 bits (> 2^31).
+    A = tvm.tirx.decl_buffer((248320, 2560), T.uint8, name="A")
+    A_viewed = T.view(A, (248320, 5120), dtype=T.float4_e2m1fn)
+    assert tuple(int(dim) for dim in A_viewed.shape) == (248320, 5120)
+    assert T.reshape(A, (2560, 248320)).data.same_as(A.data)
+    with pytest.raises(ValueError, match="logical bit count"):
+        T.view(A, (248320, 5121), dtype=T.float4_e2m1fn)
+
+
+def test_view_more_than_int32_bits_symbolic():
+    n = T.dynamic("n")
+    A = tvm.tirx.decl_buffer((n, 2560), T.uint8, name="A")
+    assert A.shape[0].same_as(T.view(A, (n, 5120), dtype=T.float4_e2m1fn).shape[0])
+    with pytest.raises(ValueError, match="logical bit count"):
+        T.view(A, (n, 5121), dtype=T.float4_e2m1fn)
+
+
 def fp4_to_uint8_view_test(rows_per_cta=16, mask_k=256):
     @T.prim_func
     def main(

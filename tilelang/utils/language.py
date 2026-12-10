@@ -453,12 +453,25 @@ def bits_product(shape: list[PrimExpr], dtype: str) -> PrimExpr:
     For vector types (e.g. ``bfloat16x2``) ``DataType.bits`` returns the
     per-lane width, not the full element width.  Multiply by ``lanes`` so
     that the total bit count is correct.
+
+    The product is formed in int64: the bits of a buffer with 2^31 or more of
+    them (e.g. a 248320 x 5120 fp4 weight) would wrap in int32.
     """
-    result = tirx.IntImm("int32", 1) if len(shape) == 0 else shape[0]
-    for i in range(1, len(shape)):
-        result = result * shape[i]
     dt = DataType(dtype)
-    return result * dt.bits * dt.lanes
+    result = tirx.IntImm("int64", dt.bits * dt.lanes)
+    for extent in shape:
+        result = result * _as_int64(extent)
+    return result
+
+
+def _as_int64(value) -> PrimExpr:
+    if isinstance(value, int):
+        return tirx.IntImm("int64", value)
+    if isinstance(value, tirx.IntImm):
+        return tirx.IntImm("int64", value.value)
+    if value.dtype == "int64":
+        return value
+    return tirx.Cast("int64", value)
 
 
 def prim_expr_equal(lhs, rhs) -> bool:
