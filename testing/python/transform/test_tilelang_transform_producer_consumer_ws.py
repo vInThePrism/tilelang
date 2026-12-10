@@ -189,6 +189,36 @@ def prelude_tma_wait_sink(block=64, iters=2, dtype="float16", threads=128):
     return main
 
 
+def prelude_tma_read_before_loop(block=64, iters=2, dtype="float16", threads=128):
+    """A pre-loop TMA load whose destination is also read before the pipeline loop."""
+
+    @T.prim_func
+    def main(
+        Q: T.Buffer((iters * block, block), dtype),
+        K_in: T.Buffer((block, block), dtype),
+        O: T.Buffer((block, block), dtype),
+    ):
+        with T.Kernel(1, threads=threads) as _:
+            K_shared = T.alloc_shared((block, block), dtype)
+            q = T.alloc_shared((block, block), dtype)
+            acc = T.alloc_fragment((block, block), "float32")
+            out = T.alloc_fragment((block, block), "float32")
+
+            T.copy(K_in[0, 0], K_shared)
+            # Reads K_shared before the pipeline loop starts.
+            T.copy(K_shared, out)
+            for ko in T.Pipelined(iters, num_stages=2):
+                T.copy(Q[ko * block, 0], q)
+                T.clear(acc)
+                T.gemm(K_shared, q, acc, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                for i, j in T.Parallel(block, block):
+                    out[i, j] = out[i, j] + acc[i, j]
+
+            T.copy(out, O[0, 0])
+
+    return main
+
+
 def prelude_tma_bound_index(block=64, iters=2, dtype="float16", threads=128):
     """Pre-loop TMA load uses a scalar bind that is also consumed in the WS branch."""
 
@@ -744,6 +774,25 @@ def test_tiled_ws_sinks_preloop_tma_waits_into_consumer():
 
     assert min(k_load, v_load, branch, first_wait) >= 0
     assert k_load < v_load < branch < first_wait
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+def test_tiled_ws_preloop_read_of_prelude_tma_destination():
+    """A pre-loop read must see the prelude TMA load (issue #3524)."""
+    import torch
+
+    block, iters = 64, 2
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False}
+    kernel = _compile_tvm_ffi(prelude_tma_read_before_loop(block, iters), pass_configs, out_idx=[2])
+
+    torch.manual_seed(0)
+    Q = torch.randn(iters * block, block, device="cuda", dtype=torch.float16)
+    K = torch.randn(block, block, device="cuda", dtype=torch.float16)
+    for _ in range(10):
+        O = kernel(Q, K)
+        ref = K.float() + sum(K.float() @ Q[i * block : (i + 1) * block].float().T for i in range(iters))
+        torch.testing.assert_close(O.float(), ref, rtol=1e-2, atol=1e-1)
 
 
 @tilelang.testing.requires_cuda

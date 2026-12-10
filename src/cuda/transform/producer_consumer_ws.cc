@@ -1227,12 +1227,28 @@ private:
     Array<Stmt> prelude_stmts =
         CollectPreludeStmtsToPipelineLoop(orig_block->body, pipeline_loop);
     std::vector<PreludeTmaLoadPlan> prelude_tma_plans;
-    for (const Stmt &stmt : prelude_stmts) {
+    for (size_t pi = 0; pi < prelude_stmts.size(); ++pi) {
+      const Stmt &stmt = prelude_stmts[pi];
       if (ClassifyStmt(stmt, target_) != TileStmtKind::kTmaProducer) {
         continue;
       }
       Optional<Var> write_buffer_data = ExtractProducerWriteBufferData(stmt);
       if (!write_buffer_data.defined()) {
+        continue;
+      }
+      // The plan's only wait sits before the first read inside the pipeline
+      // loop. A prelude statement that reads the destination before the loop
+      // would read it before the TMA load lands (__syncthreads does not wait
+      // for it), so keep such a copy a synchronous prelude copy.
+      bool read_before_loop = false;
+      for (size_t pj = pi + 1; pj < prelude_stmts.size() && !read_before_loop;
+           ++pj) {
+        read_before_loop = AnalyzeBufferDataAccess(prelude_stmts[pj],
+                                                   write_buffer_data.value(),
+                                                   buffer_data_to_buffer_)
+                               .read;
+      }
+      if (read_before_loop) {
         continue;
       }
       int first_read = -1;
