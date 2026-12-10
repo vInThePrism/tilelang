@@ -64,7 +64,6 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             scores_scale = T.alloc_fragment([block_H], accum_dtype)
             scores_sum = T.alloc_fragment([block_H], accum_dtype)
             logsum = T.alloc_fragment([block_H], accum_dtype)
-            has_valid_block = T.alloc_var(T.bool)
 
             bid = bx
             hid = by
@@ -79,10 +78,9 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             remaining_blocks = T.floormod(num_blocks, num_split)
             loop_range = blocks_per_split + T.if_then_else(sid < remaining_blocks, 1, 0)
             start = blocks_per_split * sid + T.min(sid, remaining_blocks)
-            has_valid_block = False
             for k in T.Pipelined(loop_range, num_stages=num_stages):
-                if block_mask[bid, hid, start + k]:
-                    has_valid_block = True
+                # block_mask is per KV head; hid is a block of query heads.
+                if block_mask[bid, cur_kv_head, start + k]:
                     T.copy(K[bid, (start + k) * block_N : (start + k + 1) * block_N, cur_kv_head, :], K_shared)
                     T.clear(acc_s)
                     T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
@@ -104,11 +102,12 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
                         acc_o[i, j] *= scores_scale[i]
                     T.copy(V[bid, (start + k) * block_N : (start + k + 1) * block_N, cur_kv_head, :], V_shared)
                     T.gemm(acc_s_cast, V_shared, acc_o, policy=T.GemmWarpPolicy.FullRow)
-            if has_valid_block:
-                for i, j in T.Parallel(block_H, dim_v):
-                    acc_o[i, j] /= logsum[i]
-                for i in T.Parallel(block_H):
-                    logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
+            # A split with no selected key has logsum 0: write a zero partial with
+            # lse = -inf so the combine leaves it out.
+            for i, j in T.Parallel(block_H, dim_v):
+                acc_o[i, j] = T.if_then_else(logsum[i] > 0, acc_o[i, j] / logsum[i], 0)
+            for i in T.Parallel(block_H):
+                logsum[i] = T.if_then_else(logsum[i] > 0, T.log2(logsum[i]) + scores_max[i] * scale, -T.infinity(accum_dtype))
 
             # TODO(lei): Support T.Parallel(valid_block_H)
             for i in T.Parallel(block_H):
@@ -126,24 +125,22 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             lse_logsum_local = T.alloc_var(accum_dtype)
             lse_max_local = T.alloc_var(accum_dtype)
             scale_local = T.alloc_var(accum_dtype)
-            max_split = T.alloc_var(T.int32)
 
             T.clear(lse_logsum_local)
             T.clear(o_accum_local)
             lse_max_local = -T.infinity(accum_dtype)
             for k in T.serial(num_split):
-                lse_local_split = glse[bz, by, k]
-                if lse_local_split != 0:
-                    max_split = k
-                    lse_max_local = T.max(lse_max_local, glse[bz, by, k])
+                lse_max_local = T.max(lse_max_local, glse[bz, by, k])
 
+            # Empty splits have lse = -inf and add nothing. A head with no selected key in
+            # any split keeps a zero output.
             for k in T.Pipelined(num_split, num_stages=1):
-                if k <= max_split:
-                    lse_local_split = glse[bz, by, k]
+                lse_local_split = glse[bz, by, k]
+                if lse_local_split != -T.infinity(accum_dtype):
                     lse_logsum_local += T.exp2(lse_local_split - lse_max_local)
             lse_logsum_local = T.log2(lse_logsum_local) + lse_max_local
             for k in T.serial(num_split):
-                if k <= max_split:
+                if glse[bz, by, k] != -T.infinity(accum_dtype):
                     for i in T.Parallel(dim_v):
                         po_local[i] = Output_partial[bz, by, k, i]
                     lse_local_split = glse[bz, by, k]
@@ -361,6 +358,7 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
     model = SparseFlashAttn(batch, heads, heads_kv, dim, dim_v, block_size)
     out = model(Q, K, V, block_mask, cache_seqlens)
     assert_close("output", ref, out, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
 
     ## latency reference
     if flash_attn_varlen_supported(Q.device):

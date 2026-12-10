@@ -23,5 +23,11 @@ def test_example_tilelang_sparse_gqa_decode_varlen_mask():
     example_tilelang_sparse_gqa_decode_varlen_mask.main(batch=1, max_cache_seqlen=2048)
 
 
+@tilelang.testing.requires_cuda
+def test_example_tilelang_sparse_gqa_decode_varlen_mask_wide_group():
+    # heads // heads_kv > block_H: several query-head blocks share one KV head's block mask.
+    example_tilelang_sparse_gqa_decode_varlen_mask.main(batch=1, heads=128, heads_kv=1, max_cache_seqlen=2048)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
